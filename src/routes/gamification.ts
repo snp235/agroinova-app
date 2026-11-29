@@ -24,15 +24,83 @@ function calculateLevel(xp: number, coletas: number) {
   return { ...current, progress: Math.min(progress, 100), nextLevelXp: next?.minXp };
 }
 
-const MEDALS = [
-  { id: 'm1', name: 'Primeira Coleta', description: 'Registrou a primeira coleta', icon: '🌱', condition: (u: any) => u.coletas >= 1 },
-  { id: 'm2', name: 'Explorador', description: 'Fez 5 coletas', icon: '🔍', condition: (u: any) => u.coletas >= 5 },
-  { id: 'm3', name: 'Pesquisador', description: 'Fez 20 coletas', icon: '🔬', condition: (u: any) => u.coletas >= 20 },
-  { id: 'm4', name: 'Naturalista', description: 'Fez 50 coletas', icon: '🌿', condition: (u: any) => u.coletas >= 50 },
-  { id: 'm5', name: 'Sequência de 3', description: 'Manteve sequência de 3 dias', icon: '🔥', condition: (u: any) => u.streak >= 3 },
-  { id: 'm6', name: 'Sequência de 7', description: 'Manteve sequência de 7 dias', icon: '⚡', condition: (u: any) => u.streak >= 7 },
-  { id: 'm18', name: 'Nível Broto', description: 'Atingiu o nível Broto', icon: '🌾', condition: (u: any) => u.xp >= 100 },
+// Catálogo de medalhas: mesmos ids e regras do frontend (src/lib/gamificationHelpers.ts).
+// O estado é recalculado a partir dos dados a cada consulta.
+interface DadosMedalhas {
+  coletas: number;
+  streak: number;
+  foodIndex: number | null;
+  temSerVivo: boolean;
+  temImpacto: boolean;
+  especies: number;
+  identificadas: number;
+  maxDiasNoMes: number;
+  eventos: number;
+  mutiroes: number;
+  eventosAbertos: number;
+  pioneiro: boolean;
+}
+
+const MEDALS: { id: string; condition: (d: DadosMedalhas) => boolean }[] = [
+  { id: 'm1', condition: d => d.coletas >= 1 },
+  { id: 'm2', condition: d => d.coletas >= 10 },
+  { id: 'm3', condition: d => d.coletas >= 20 },
+  { id: 'm4', condition: d => d.coletas >= 50 },
+  { id: 'm5', condition: d => d.coletas >= 100 },
+  { id: 'm6', condition: d => d.temSerVivo && d.temImpacto },
+  { id: 'm7', condition: d => d.especies >= 5 },
+  // m8 (planta, inseto e fungo): a plataforma ainda não registra o reino do ser vivo.
+  { id: 'm8', condition: () => false },
+  { id: 'm9', condition: d => d.especies >= 15 },
+  { id: 'm10', condition: d => d.streak >= 3 },
+  { id: 'm11', condition: d => d.streak >= 7 },
+  { id: 'm12', condition: d => d.maxDiasNoMes >= 20 },
+  { id: 'm13', condition: d => d.eventos >= 1 },
+  { id: 'm14', condition: d => d.mutiroes >= 3 },
+  { id: 'm15', condition: d => d.eventosAbertos >= 5 },
+  { id: 'm16', condition: d => d.identificadas >= 1 },
+  { id: 'm17', condition: d => d.identificadas >= 10 },
+  { id: 'm18', condition: d => d.foodIndex !== null },
+  { id: 'm19', condition: d => d.pioneiro },
 ];
+
+async function dadosMedalhas(user: { id: string; coletas: number; streak: number; foodIndex: number | null }): Promise<DadosMedalhas> {
+  const [coletas, posts, interesses, primeiros] = await Promise.all([
+    prisma.post.findMany({
+      where: { authorId: user.id, type: 'coleta', status: 'ativo' },
+      select: { category: true, sciVerified: true, sciScientificName: true },
+    }),
+    prisma.post.findMany({ where: { authorId: user.id, status: 'ativo' }, select: { createdAt: true } }),
+    prisma.eventInterest.findMany({ where: { userId: user.id }, select: { event: { select: { type: true, category: true } } } }),
+    prisma.user.findMany({ orderBy: { createdAt: 'asc' }, take: 10, select: { id: true } }),
+  ]);
+
+  const verificadas = coletas.filter(c => c.sciVerified);
+  const especies = new Set(verificadas.map(c => c.sciScientificName?.trim().toLowerCase()).filter(Boolean));
+
+  const diasPorMes = new Map<string, Set<string>>();
+  for (const p of posts) {
+    const dia = p.createdAt.toISOString().slice(0, 10);
+    const mes = dia.slice(0, 7);
+    if (!diasPorMes.has(mes)) diasPorMes.set(mes, new Set());
+    diasPorMes.get(mes)!.add(dia);
+  }
+
+  return {
+    coletas: user.coletas,
+    streak: user.streak,
+    foodIndex: user.foodIndex,
+    temSerVivo: coletas.some(c => c.category === 'ser-vivo'),
+    temImpacto: coletas.some(c => c.category === 'impacto-ambiental'),
+    especies: especies.size,
+    identificadas: verificadas.length,
+    maxDiasNoMes: Math.max(0, ...[...diasPorMes.values()].map(d => d.size)),
+    eventos: interesses.length,
+    mutiroes: interesses.filter(i => i.event.category === 'mutirao').length,
+    eventosAbertos: interesses.filter(i => i.event.type === 'aberto').length,
+    pioneiro: primeiros.some(u => u.id === user.id),
+  };
+}
 
 // GET /api/gamification/me
 router.get('/me', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -48,22 +116,21 @@ router.get('/me', requireAuth, async (req: AuthRequest, res: Response) => {
 
   const level = calculateLevel(user.xp, user.coletas);
 
-  // Verificar e conceder medalhas automaticamente
-  const newMedals: string[] = [];
-  for (const medal of MEDALS) {
-    const alreadyHas = user.medals.some(m => m.medalId === medal.id);
-    if (!alreadyHas && medal.condition(user)) {
-      await prisma.userMedal.create({ data: { userId: user.id, medalId: medal.id } }).catch(() => {});
-      newMedals.push(medal.id);
-    }
+  // Recalcula as medalhas e sincroniza os registros (o painel admin conta UserMedal).
+  // Registros que não batem com o catálogo atual (ids antigos com outro significado) são removidos.
+  const dados = await dadosMedalhas(user);
+  const conquistadas = MEDALS.filter(m => m.condition(dados)).map(m => m.id);
+  const newMedals = conquistadas.filter(id => !user.medals.some(um => um.medalId === id));
+  if (newMedals.length) {
+    await prisma.userMedal.createMany({ data: newMedals.map(medalId => ({ userId: user.id, medalId })) }).catch(() => {});
   }
+  await prisma.userMedal.deleteMany({ where: { userId: user.id, medalId: { notIn: conquistadas } } });
 
-  const allMedals = await prisma.userMedal.findMany({ where: { userId: req.userId } });
-  const medals = MEDALS.map(m => ({
-    ...m,
-    unlocked: allMedals.some(um => um.medalId === m.id),
-    unlockedAt: allMedals.find(um => um.medalId === m.id)?.unlockedAt,
-  }));
+  const registros = await prisma.userMedal.findMany({ where: { userId: user.id } });
+  const medals = MEDALS.map(m => {
+    const registro = registros.find(um => um.medalId === m.id);
+    return { id: m.id, unlocked: !!registro, unlockedAt: registro?.unlockedAt };
+  });
 
   // Missões dinâmicas baseadas no progresso do usuário
   const missions = [

@@ -63,7 +63,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
 
   const gardens = await prisma.garden.findMany({
     where,
-    include: { ...gardenInclude, _count: { select: { participants: true } } },
+    include: { ...gardenInclude, _count: { select: { participants: true, posts: { where: { status: 'ativo' } } } } },
     orderBy: [{ featured: 'desc' }, { createdAt: 'desc' }],
   });
 
@@ -74,7 +74,7 @@ router.get('/', async (req: AuthRequest, res: Response) => {
 router.get('/:id', async (req: AuthRequest, res: Response) => {
   const garden = await prisma.garden.findUnique({
     where: { id: req.params.id },
-    include: gardenInclude,
+    include: { ...gardenInclude, _count: { select: { posts: { where: { status: 'ativo' } } } } },
   });
   if (!garden) { res.status(404).json({ error: 'Horta não encontrada' }); return; }
   res.json(formatGarden(garden));
